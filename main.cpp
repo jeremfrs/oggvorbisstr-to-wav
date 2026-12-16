@@ -25,6 +25,7 @@ constexpr uint32_t VARIANT_INT = 3;
 constexpr uint32_t VARIANT_FLOAT = 4;
 constexpr uint32_t VARIANT_STRING = 5;
 constexpr uint32_t VARIANT_OBJECT = 24;
+constexpr uint32_t VARIANT_DICTIONARY = 26;
 constexpr uint32_t VARIANT_ARRAY = 30;
 constexpr uint32_t VARIANT_PACKED_BYTE_ARRAY = 31;
 constexpr uint32_t VARIANT_PACKED_INT32_ARRAY = 32;
@@ -217,6 +218,14 @@ void skip_variant_body(ByteReader &br, uint32_t type) {
 			uint32_t len = br.read_u32() & 0x7FFFFFFF;
 			for (uint32_t i = 0; i < len; ++i) {
 				skip_variant(br);
+			}
+			return;
+		}
+		case VARIANT_DICTIONARY: {
+			uint32_t len = br.read_u32() & 0x7FFFFFFF;
+			for (uint32_t i = 0; i < len; ++i) {
+				skip_variant(br); //key
+				skip_variant(br); //value
 			}
 			return;
 		}
