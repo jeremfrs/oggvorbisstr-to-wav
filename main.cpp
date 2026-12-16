@@ -15,6 +15,8 @@
 
 namespace {
 
+// Godot's core/io/resource_format_binary.{h,cpp} uses its own Variant IDs.
+constexpr uint32_t FORMAT_FLAG_UIDS = 2;
 constexpr uint32_t FORMAT_FLAG_REAL_T_IS_DOUBLE = 4;
 constexpr uint32_t FORMAT_FLAG_HAS_SCRIPT_CLASS = 8;
 constexpr uint32_t RESERVED_FIELDS = 11;
@@ -24,6 +26,18 @@ constexpr uint32_t VARIANT_BOOL = 2;
 constexpr uint32_t VARIANT_INT = 3;
 constexpr uint32_t VARIANT_FLOAT = 4;
 constexpr uint32_t VARIANT_STRING = 5;
+constexpr uint32_t VARIANT_VECTOR2 = 10;
+constexpr uint32_t VARIANT_RECT2 = 11;
+constexpr uint32_t VARIANT_VECTOR3 = 12;
+constexpr uint32_t VARIANT_PLANE = 13;
+constexpr uint32_t VARIANT_QUATERNION = 14;
+constexpr uint32_t VARIANT_AABB = 15;
+constexpr uint32_t VARIANT_BASIS = 16;
+constexpr uint32_t VARIANT_TRANSFORM3D = 17;
+constexpr uint32_t VARIANT_TRANSFORM2D = 18;
+constexpr uint32_t VARIANT_COLOR = 20;
+constexpr uint32_t VARIANT_NODE_PATH = 22;
+constexpr uint32_t VARIANT_RID = 23;
 constexpr uint32_t VARIANT_OBJECT = 24;
 constexpr uint32_t VARIANT_DICTIONARY = 26;
 constexpr uint32_t VARIANT_ARRAY = 30;
@@ -36,8 +50,18 @@ constexpr uint32_t VARIANT_PACKED_COLOR_ARRAY = 36;
 constexpr uint32_t VARIANT_PACKED_VECTOR2_ARRAY = 37;
 constexpr uint32_t VARIANT_INT64 = 40;
 constexpr uint32_t VARIANT_DOUBLE = 41;
+constexpr uint32_t VARIANT_CALLABLE = 42;
+constexpr uint32_t VARIANT_SIGNAL = 43;
+constexpr uint32_t VARIANT_STRING_NAME = 44;
+constexpr uint32_t VARIANT_VECTOR2I = 45;
+constexpr uint32_t VARIANT_RECT2I = 46;
+constexpr uint32_t VARIANT_VECTOR3I = 47;
 constexpr uint32_t VARIANT_PACKED_INT64_ARRAY = 48;
 constexpr uint32_t VARIANT_PACKED_FLOAT64_ARRAY = 49;
+constexpr uint32_t VARIANT_VECTOR4 = 50;
+constexpr uint32_t VARIANT_VECTOR4I = 51;
+constexpr uint32_t VARIANT_PROJECTION = 52;
+constexpr uint32_t VARIANT_PACKED_VECTOR4_ARRAY = 53;
 
 constexpr uint32_t OBJECT_EMPTY = 0;
 constexpr uint32_t OBJECT_EXTERNAL_RESOURCE = 1;
@@ -66,9 +90,26 @@ public:
 		pos_ += len;
 	}
 
+	void skip_elements(size_t count, size_t stride) {
+		if (count > (size() - position()) / stride) {
+			throw std::runtime_error("unexpected end of file");
+		}
+		pos_ += count * stride;
+	}
+
+	void skip_reals(size_t components, size_t count = 1) {
+		skip_elements(count, components * (real_is_double_ ? 8 : 4));
+	}
+
 	uint8_t read_u8() {
 		ensure(1);
 		return data_[pos_++];
+	}
+
+	uint16_t read_u16() {
+		uint16_t first = read_u8();
+		uint16_t second = read_u8();
+		return big_endian_ ? (first << 8) | second : first | (second << 8);
 	}
 
 	uint32_t read_u32() {
@@ -150,7 +191,7 @@ public:
 
 private:
 	void ensure(size_t len) {
-		if (pos_ + len > data_.size()) {
+		if (len > data_.size() - pos_) {
 			throw std::runtime_error("unexpected end of file");
 		}
 	}
@@ -195,10 +236,11 @@ void skip_variant(ByteReader &br) {
 void skip_variant_body(ByteReader &br, uint32_t type) {
 	switch (type) {
 		case VARIANT_NIL:
+		case VARIANT_CALLABLE:
+		case VARIANT_SIGNAL:
 			return;
 		case VARIANT_BOOL:
-			br.read_u32();
-			return;
+		case VARIANT_RID:
 		case VARIANT_INT:
 			br.read_u32();
 			return;
@@ -212,8 +254,47 @@ void skip_variant_body(ByteReader &br, uint32_t type) {
 			br.read_f64();
 			return;
 		case VARIANT_STRING:
+		case VARIANT_STRING_NAME:
 			br.read_string();
 			return;
+		case VARIANT_VECTOR2:
+			return br.skip_reals(2);
+		case VARIANT_VECTOR3:
+			return br.skip_reals(3);
+		case VARIANT_RECT2:
+		case VARIANT_VECTOR4:
+		case VARIANT_PLANE:
+		case VARIANT_QUATERNION:
+			return br.skip_reals(4);
+		case VARIANT_AABB:
+		case VARIANT_TRANSFORM2D:
+			return br.skip_reals(6);
+		case VARIANT_BASIS:
+			return br.skip_reals(9);
+		case VARIANT_TRANSFORM3D:
+			return br.skip_reals(12);
+		case VARIANT_PROJECTION:
+			return br.skip_reals(16);
+		case VARIANT_VECTOR2I:
+			return br.skip(8);
+		case VARIANT_VECTOR3I:
+			return br.skip(12);
+		case VARIANT_RECT2I:
+		case VARIANT_VECTOR4I:
+		case VARIANT_COLOR: // Always four float32 components.
+			return br.skip(16);
+		case VARIANT_NODE_PATH: {
+			// Godot 4 stores the absolute flag in the subname count.
+			uint32_t names = br.read_u16();
+			uint32_t subnames = br.read_u16() & 0x7FFF;
+			for (uint32_t i = 0; i < names + subnames; ++i) {
+				uint32_t id = br.read_u32();
+				if (id & 0x80000000u) { // Inline string instead of a table index.
+					br.skip(id & 0x7FFFFFFFu);
+				}
+			}
+			return;
+		}
 		case VARIANT_ARRAY: {
 			uint32_t len = br.read_u32() & 0x7FFFFFFF;
 			for (uint32_t i = 0; i < len; ++i) {
@@ -238,16 +319,9 @@ void skip_variant_body(ByteReader &br, uint32_t type) {
 			}
 			return;
 		}
-		case VARIANT_PACKED_INT32_ARRAY: {
-			uint32_t len = br.read_u32();
-			br.skip(static_cast<size_t>(len) * 4);
-			return;
-		}
-		case VARIANT_PACKED_FLOAT32_ARRAY: {
-			uint32_t len = br.read_u32();
-			br.skip(static_cast<size_t>(len) * 4);
-			return;
-		}
+		case VARIANT_PACKED_INT32_ARRAY:
+		case VARIANT_PACKED_FLOAT32_ARRAY:
+			return br.skip_elements(br.read_u32(), 4);
 		case VARIANT_PACKED_STRING_ARRAY: {
 			uint32_t len = br.read_u32();
 			for (uint32_t i = 0; i < len; ++i) {
@@ -255,37 +329,17 @@ void skip_variant_body(ByteReader &br, uint32_t type) {
 			}
 			return;
 		}
-		case VARIANT_PACKED_VECTOR2_ARRAY: {
-			uint32_t len = br.read_u32();
-			for (uint32_t i = 0; i < len * 2u; ++i) {
-				br.read_real();
-			}
-			return;
-		}
-		case VARIANT_PACKED_VECTOR3_ARRAY: {
-			uint32_t len = br.read_u32();
-			for (uint32_t i = 0; i < len * 3u; ++i) {
-				br.read_real();
-			}
-			return;
-		}
-		case VARIANT_PACKED_COLOR_ARRAY: {
-			uint32_t len = br.read_u32();
-			for (uint32_t i = 0; i < len * 4u; ++i) {
-				br.read_f32();
-			}
-			return;
-		}
-		case VARIANT_PACKED_INT64_ARRAY: {
-			uint32_t len = br.read_u32();
-			br.skip(static_cast<size_t>(len) * 8);
-			return;
-		}
-		case VARIANT_PACKED_FLOAT64_ARRAY: {
-			uint32_t len = br.read_u32();
-			br.skip(static_cast<size_t>(len) * 8);
-			return;
-		}
+		case VARIANT_PACKED_VECTOR2_ARRAY:
+			return br.skip_reals(2, br.read_u32());
+		case VARIANT_PACKED_VECTOR3_ARRAY:
+			return br.skip_reals(3, br.read_u32());
+		case VARIANT_PACKED_VECTOR4_ARRAY:
+			return br.skip_reals(4, br.read_u32());
+		case VARIANT_PACKED_COLOR_ARRAY:
+			return br.skip_elements(br.read_u32(), 16);
+		case VARIANT_PACKED_INT64_ARRAY:
+		case VARIANT_PACKED_FLOAT64_ARRAY:
+			return br.skip_elements(br.read_u32(), 8);
 		case VARIANT_OBJECT: {
 			uint32_t objtype = br.read_u32();
 			switch (objtype) {
@@ -443,6 +497,9 @@ PacketSequence load_oggvorbisstr(const std::string &path) {
 	for (uint32_t i = 0; i < external_count; ++i) {
 		br.read_string();
 		br.read_string();
+		if (format_flags & FORMAT_FLAG_UIDS) {
+			br.read_u64();
+		}
 	}
 
 	uint32_t internal_count = br.read_u32();
